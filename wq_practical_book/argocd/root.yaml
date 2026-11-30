@@ -8,11 +8,14 @@ spec:
   source:
     repoURL: https://github.com/Tsuweiquan/WQ-Learn-Book.git
     targetRevision: main
-    path: wq_practical_book/argocd/apps
+    path: wq_practical_book/argocd
+    directory:
+      recurse: true
+      exclude: root.yaml
   destination:
     server: https://kubernetes.default.svc
     namespace: argocd
   syncPolicy:
     automated:
-      prune: true
+      prune: false
       selfHeal: true
