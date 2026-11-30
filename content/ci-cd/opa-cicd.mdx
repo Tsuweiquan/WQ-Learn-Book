@@ -1,0 +1,1948 @@
+---
+title: "OPA for CI/CD: Let Only Scanned, Approved and Signed Images Reach Production"
+shortTitle: OPA for CI/CD
+summary: "How a platform team can use Open Policy Agent (OPA) to control continuous delivery across many repos. Policies decide which GitHub Actions may run, make the release workflow scan, check severity and sign in that order, and block images with Critical vulnerabilities or without a trusted signature. The design works before you have any of those actions: the lab starts with sample evidence, then swaps in real Trivy scans and Cosign signatures on your laptop. It also covers how teams can get around a gate, and the Rego and command-line mistakes that make a policy pass when it should block."
+indexSummary: "Policy as code for delivery: approved actions, scan → severity check → sign, deploy gate; OPA, Conftest, Trivy, Cosign"
+added: "2026-11-30"
+tags: [Open Policy Agent, Rego, Conftest, GitHub Actions, Trivy, Cosign, Sigstore, Supply chain security]
+---
+
+<Muted>
+Builds on [Enterprise CD on GitHub](/ci-cd/enterprise-cd-github) (promotion pipelines and platform-owned workflows), [OCI images and registries](/containers/oci-images-registries) (tags and digests) and [Argo CD GitOps from OCI](/ci-cd/argocd-gitops). Versions: OPA 1.23.0, Conftest 0.71.1 (with OPA 1.21.1), Trivy 0.76.2, Cosign 3.1.6. GitHub features are described from the Enterprise Cloud docs.
+</Muted>
+
+<Note title="What was tested, and what wasn't">
+
+**Tested on the Ubuntu PC while writing this page:**
+
+- every policy and its 51 tests;
+- the Conftest checks, and the script in the central PR check ([3.10](#im-github));
+- the sample evidence;
+- real Trivy scans of two images;
+- Cosign signing and verification with a local key. It also worked on a Docker network with no internet access, so the lab's signing setup doesn't need the public log.
+- the Rego in the cluster policy ([3.11](#im-cluster)), using OPA.
+
+**Not tested:**
+
+- the workflows running on GitHub, and keyless signing;
+- organization rulesets;
+- the decision service ([1.4](#arch-c));
+- policy-controller in a cluster.
+
+`acme`, `1111…` and `2222…` are placeholders. The other action commits are real, and were looked up on 30 November 2026. Review each one before you approve it.
+
+</Note>
+
+<Part level={1} id="arch" title="Architecture examples" toc="Architecture">
+
+<Block id="arch-goal" title="1.1 The goal: scan, check, sign, then check again" toc="1.1 The goal">
+
+A platform team wants the same rules for every app:
+
+1. Workflows may only use **approved actions**.
+2. Every release must use a **scanning** action, a **severity check** and a **signing** action, in that order.
+3. An image with a **Critical** vulnerability can't be released or deployed.
+4. Only images **signed by the platform's release workflow** can be deployed.
+
+```mermaid
+flowchart TB
+  pr[Pull request] --> static{OPA: are the<br/>actions approved?}
+  static -->|yes| build[Build and push<br/>by digest]
+  subgraph release[Platform release workflow]
+    build --> scan[Scan<br/>trivy-action]
+    scan --> gate{OPA: any<br/>Critical?}
+    gate -->|no| sign[Sign<br/>cosign-installer]
+  end
+  sign --> deploy{OPA: trusted signer<br/>and good scan?}
+  deploy -->|yes| prod[Deploy the digest]
+  gate -->|yes| stop[Stop: nothing is signed]
+```
+
+**The order matters.** The workflow signs only after the check passes, and only that workflow's signature is trusted. So a trusted signature also shows that the image passed the check. If signing came first, it would only show that the image was built.
+
+Each rule needs a different check:
+
+| Rule | When it's checked | What OPA looks at |
+| --- | --- | --- |
+| Approved actions only | On a pull request | The workflow files |
+| Scan, check and sign, in order | When the platform's workflow changes | The platform's workflow file |
+| No Critical vulnerabilities | Before signing, and again before each deployment | The scan of that exact image |
+| Trusted signature | Before each deployment, and again in the cluster | The signature, after Cosign has verified it |
+
+</Block>
+
+<Block id="arch-a" title="1.2 Architecture A · Check workflow files on every pull request" toc="1.2 A · Check workflow files">
+
+An organization ruleset requires one central workflow on every repo's pull requests. It runs Conftest, which uses OPA, on that repo's workflow files.
+
+```mermaid
+flowchart LR
+  dev[App team<br/>changes a workflow] --> pr[Pull request]
+  rules[Organization ruleset] -. requires .-> check[workflow-policy<br/>central workflow]
+  pr --> check
+  pol[(Policy repo<br/>Rego + approved list)] --> check
+  check -->|pass| merge[Can merge]
+  check -->|fail| fix[Shows the reason on the PR]
+```
+
+This is the same idea as the [ApplicationSet policy](/practical/policies/argocd/README.md) in this repo's PR checks, but applied to workflow files.
+
+<Fit>
+<Pros title="Fits when">
+
+- You want results quickly. It needs no new service, and developers see the reason on their pull request.
+- You're finding out what's already in use. It can report problems for a while before it blocks anything.
+
+</Pros>
+<Cons title="Watch out for">
+
+- It only reads files. It can't tell whether a scan really ran or what it found ([2.3](#th-bypass)).
+- It runs after the file is pushed. A workflow triggered by `push` may already have run on that branch, so use GitHub's own action rules as well ([2.7](#th-github)).
+
+</Cons>
+</Fit>
+
+</Block>
+
+<Block id="arch-b" title="1.3 Architecture B · A release workflow owned by the platform team" toc="1.3 B · Platform release workflow">
+
+App repos call one reusable workflow. It contains the required actions, and the app team can't change its steps. Each deployment uses a second platform workflow, which checks the signature and scan again.
+
+```mermaid
+flowchart TB
+  app[App repo<br/>calls the workflow by commit] --> rel
+  subgraph platform[Platform repo]
+    subgraph rel[secure-release.yml]
+      s1[Build] --> s2[Scan] --> s3{OPA:<br/>vulnerabilities} -->|allowed| s4[Attach the scan result<br/>and sign]
+    end
+    subgraph dep[secure-deploy.yml]
+      d1[Cosign verifies the<br/>signature and scan result] --> d2{OPA:<br/>release}
+    end
+  end
+  s4 --> reg[(Registry<br/>image, signature, scan result)]
+  reg --> d1
+  d2 -->|allowed| env[Dev, then QA, then prod]
+```
+
+When a workflow signs with Cosign's keyless mode, Sigstore's certificate contains GitHub's `job_workflow_ref` value. For a reusable workflow, that's **the platform's workflow**, not the app repo. So the deployment can trust that one workflow. If an app team signs an image in its own workflow, the certificate names a different workflow, and the image is rejected.
+
+<Fit>
+<Pros title="Fits when">
+
+- Many teams release in a similar way, and one team can look after the workflow.
+- You need evidence for auditors. Each image has a signed scan result, linked to its exact digest.
+
+</Pros>
+<Cons title="Watch out for">
+
+- The platform team becomes part of every release. The workflow needs owners, versions, support and a plan for emergencies.
+- App teams could still deploy another way. Only the platform's deploy workflow should have access to production ([2.3](#th-bypass)).
+
+</Cons>
+</Fit>
+
+</Block>
+
+<Block id="arch-c" title="1.4 Architecture C · A decision service for deployments" toc="1.4 C · Decision service">
+
+GitHub can ask an outside system before a job uses a protected environment. This is called a **custom deployment protection rule**, and it's provided by a GitHub App. The app gathers evidence itself, asks a central OPA server and sends GitHub the answer.
+
+```mermaid
+sequenceDiagram
+  participant W as Deploy job
+  participant G as GitHub environment
+  participant A as Your GitHub App
+  participant R as Registry
+  participant O as OPA server
+  W->>G: Wants to use production
+  G->>A: deployment_protection_rule webhook
+  A->>R: Verify the signature and scan result
+  A->>O: POST /v1/data/release/allow
+  O-->>A: result true, or something else
+  O-->>O: Record the decision
+  A->>G: Approved or rejected
+  G-->>W: Start or stop the job
+```
+
+- **Only approve an exact `true`.** If the policy doesn't exist or has no answer, OPA still returns HTTP 200, but leaves out `result`. The app must reject that, as well as errors and timeouts.
+- **The app must find the digest itself.** It shouldn't accept a digest or scan result from the job that's asking for approval.
+- **OPA can record each decision**, including its input and policy version. Hide any sensitive values using OPA's decision log masking.
+
+<Fit>
+<Pros title="Fits when">
+
+- Deployments use many different workflows or tools, but all need the same decision.
+- You need one audit log, or rules that use live data, such as a change freeze.
+
+</Pros>
+<Cons title="Watch out for">
+
+- You have to build and run this service. If it's down, deployments stop.
+- Custom protection rules are in **public preview**. On the Free, Pro and Team plans, they only work in public repos.
+- Administrators can bypass environment rules by default. Turn that off for production.
+
+</Cons>
+</Fit>
+
+</Block>
+
+<Block id="arch-d" title="1.5 Architecture D · Check again in the cluster" toc="1.5 D · Check in the cluster">
+
+The last check runs when Kubernetes is asked to start a pod. It catches images that skipped the pipeline, such as a manual `kubectl apply` or a GitOps change that points to the wrong image.
+
+```mermaid
+flowchart LR
+  git[(GitOps repo<br/>image digest)] --> argo[Argo CD]
+  human[kubectl] --> api
+  argo --> api[Kubernetes API]
+  api --> pc{policy-controller:<br/>trusted signer and<br/>good scan result?}
+  pc -->|yes| pod[Pod starts]
+  pc -->|no| deny[Rejected]
+  reg[(Registry)] --> pc
+```
+
+- **Sigstore policy-controller** verifies signatures and signed data itself, and can apply a Rego policy to that data ([3.11](#im-cluster)).
+- **Gatekeeper** is OPA's Kubernetes admission controller. To check registry data, such as signatures, it needs an external data provider that does the checking.
+
+<Fit>
+<Pros title="Fits when">
+
+- More than one tool or person can deploy to the cluster.
+- You use GitOps. Argo CD deploys what's in Git, so the cluster needs its own check.
+
+</Pros>
+<Cons title="Watch out for">
+
+- It can block an urgent fix or a pod that needs to restart. Test it thoroughly, and plan for emergencies.
+- It uses a stored scan, so it won't know about vulnerabilities found since then. Images need regular rescans.
+
+</Cons>
+</Fit>
+
+</Block>
+
+<Block id="arch-compare" title="1.6 Choosing between them" toc="1.6 Choosing">
+
+| | A · Workflow files | B · Platform workflow | C · Decision service | D · Cluster |
+| --- | --- | --- | --- | --- |
+| **Checks** | What the files say | What happened during the release | Evidence at deployment | The image being started |
+| **Checks that a scan and signature really exist** | No | Yes | Yes | Yes |
+| **Covers deployments outside GitHub** | No | No | Only if those tools ask it | Yes, in that cluster |
+| **Work to set up** | Low | Medium | High | Medium to high |
+| **If it's down** | PRs can't merge | Releases or deployments stop | Deployments stop | Depends on the webhook's failure setting |
+
+**Where to start:** use A and B together. Then add D for production clusters, because it covers deployments that skip the pipeline. Add C only if you need one decision point for many tools, live data or a central audit log.
+
+If several checks use the same rule, keep one tested policy where you can. The rule for policy-controller needs its own version, because it reads a different input ([3.11](#im-cluster)).
+
+</Block>
+
+</Part>
+
+<Part level={2} id="theory" title="Theory">
+
+<Block id="th-what" title="2.1 What OPA does, and what it doesn't" toc="2.1 What OPA does">
+
+OPA makes decisions, but **doesn't enforce them**. Your pipeline, GitHub App or cluster asks a question and acts on the answer. This keeps the rules out of each pipeline, so you can review, test and change them in one place.
+
+```mermaid
+flowchart LR
+  input[Input<br/>what's being checked] --> opa{OPA}
+  policy[Policy<br/>Rego rules] --> opa
+  data[Data<br/>approved lists, limits, waivers] --> opa
+  opa -->|decision| caller[The caller enforces it]
+```
+
+<Grid>
+<InfoCard title="OPA">
+
+The policy engine. `opa eval` works well for JSON from other tools, such as scan results. OPA can also run as a server.
+
+</InfoCard>
+<InfoCard title="Conftest">
+
+A command-line tool that uses OPA to test files such as YAML, Dockerfiles and Terraform. OPA's docs usually recommend it for config files.
+
+</InfoCard>
+<InfoCard title="Gatekeeper">
+
+OPA for Kubernetes. It checks resources when they're created or changed, and can audit existing ones.
+
+</InfoCard>
+<InfoCard title="Cosign">
+
+Signs images and verifies signatures. **OPA doesn't verify Sigstore signatures itself.** Cosign does that first, then OPA checks the result.
+
+</InfoCard>
+</Grid>
+
+</Block>
+
+<Block id="th-why" title="2.2 Why control the actions in a pipeline?" toc="2.2 Why control actions">
+
+An action runs inside your job, so a harmful one could steal secrets or change what you build. Two attacks shaped this design:
+
+| Attack | What happened | What it means for your policies |
+| --- | --- | --- |
+| **tj-actions/changed-files**, March 2025 (CVE-2025-30066) | Attackers moved version tags to a harmful commit that printed secrets in build logs. More than 23,000 repos were affected. | A tag can be moved, so approve full commit SHAs. |
+| **Trivy**, March 2026 (CVE-2026-33634) | Attackers moved 76 of 77 `trivy-action` tags to malware that stole credentials. They also released harmful Trivy versions. | **The scanner itself can be attacked.** Pin the action *and* the tool version, and make the scanner easy to replace. |
+
+Two details from Trivy's advisory matter here:
+
+- **Pinning an action doesn't pin the actions inside it.** Some people had pinned an older `trivy-action` commit, but it used `setup-trivy` without pinning it. They could still run the harmful version. When you approve a commit, check every `uses:` line inside it. In the `trivy-action` commit on this page, both nested actions are pinned to commits.
+- **Images pulled by digest weren't affected.** That's why the lab pins its tool images by digest.
+
+</Block>
+
+<Block id="th-bypass" title="2.3 Using the right action doesn't prove anything" toc="2.3 Getting around a gate">
+
+`setup-opa` and `cosign-installer` only **install** a tool. A workflow can include both and never check or sign anything. A scan can also run but hide its results. So the file checks help people follow the rules, but the real control is verified evidence about the image.
+
+| How someone could get around the gate | What stops it |
+| --- | --- |
+| Use a required action, but skip it with `if` or ignore its failure with `continue-on-error` | The `platform` policy blocks both on the job and its steps |
+| Add an action, but never use the tool it installs | The deployment needs a verified signature and scan result |
+| Hide findings with `.trivyignore` or `trivy.yaml`. Trivy loads both from the folder it runs in. | Keep app code in its own folder and run Trivy outside it. With the CLI, also use `--config "" --ignorefile ""`. |
+| Scan a clean image, but release a different one | Scan by digest. The policy compares it with the digest being deployed. |
+| Use an old scan from before a vulnerability was known | The policy limits the scan's age |
+| Sign the image in the app's own workflow | Trust only the platform workflow's identity |
+| Call an unreviewed commit of the platform workflow, such as one from a fork | Trust exact commits, not a pattern that matches any commit |
+| Clone another repo and run its action from `./`. GitHub says its action policies [never restrict local actions](https://docs.github.com/en/enterprise-cloud@latest/admin/enforcing-policies/enforcing-policies-for-your-enterprise/enforcing-policies-for-github-actions-in-your-enterprise). `actions.rego` allows them too. A `run:` step can also download and run code. | File checks can't fully stop this. Limit what each job can access, and check the image again before deployment. |
+| Deploy without using the platform's workflow | Give production access only to the platform's deploy workflow. With cloud logins through OIDC, check `job_workflow_ref`. Also check images in the cluster. |
+
+**Here's that second trick in the lab:** the old image has 4 Critical findings. After adding a three-line `.trivyignore`, the same scan reported 0 ([3.8](#im-scan)).
+
+</Block>
+
+<Block id="th-rego" title="2.4 Policies and commands that fail safely" toc="2.4 Failing safely">
+
+A policy **fails safely** if it blocks a release when something is missing or broken. These mistakes do the opposite, and the results come from the versions used on this page.
+
+**1. `not` can ignore missing values.** Suppose `input.x` is missing:
+
+| Expression | Result | With `import future.keywords.not` |
+| --- | --- | --- |
+| `not input.x == true` | true | true |
+| `not is_array(input.x)` | **undefined**, so the rule doesn't run | true |
+| `not input.x in ["HIGH"]` | **undefined**, so the rule doesn't run | true |
+
+Without the import, OPA looks up `input.x` before it applies `not`. The policy's tests caught this while this page was being written: a finding with no severity was allowed, and so was a scan with no list of findings. OPA's docs recommend [this import](https://www.openpolicyagent.org/docs/policy-reference/keywords/not) whenever you use `not`. It works in both tools used here.
+
+**2. A missing value in a message can cancel the rule.** If `sprintf` uses a field that doesn't exist, the whole rule is undefined, so nothing is denied. Use `object.get` with a default, or fixed text.
+
+**3. `opa eval --fail` doesn't catch `false`.** OPA's CI/CD page says that it does, but `opa eval --help` only lists undefined results, empty results and errors. This is what OPA 1.23.0 did for an image with a Critical finding:
+
+| Command or check | Exit code | Blocks the image? |
+| --- | --- | --- |
+| `opa eval --fail … data.vulnerabilities.allow` | 0 | **No** |
+| `opa eval --fail … 'data.vulnerabilities.allow == true'` | 0 | **No** |
+| `opa eval --fail-defined … 'data.vulnerabilitys.reasons[_]'` (note the typo) | 0 | **No** |
+| Continue only if `opa eval --format=raw` prints exactly `true` | 1 | Yes |
+
+The last check also blocked the typo, missing policies, a missing file and empty evidence. That's how `gate.sh` works.
+
+**4. Conftest passes when it finds no rules.** If the namespace is mistyped, it reports `0 tests, 0 passed` and exits with 0. Before each real check, the PR workflow tests a file that **must** fail. If that file passes, the workflow stops.
+
+**5. Allow what you know, not everything except what you block.** The policy lists the severities it allows. If a scanner reports `critical` in lower case, leaves out the severity or adds a new one, the image is denied.
+
+</Block>
+
+<Block id="th-severity" title="2.5 Deciding what “no Critical vulnerabilities” means" toc="2.5 The severity rule">
+
+The rule sounds simple, but you need to decide a few things first:
+
+| Question | This page | Why |
+| --- | --- | --- |
+| **Who decides?** | OPA. The scanner always exits with 0 and only writes a report. | Teams can't change the rule with scanner settings, and it's easier to replace the scanner. |
+| **What if there's no fix yet?** | It's still blocked | That's what "no Critical" means. Trivy's `--ignore-unfixed` would hide it. |
+| **Are exceptions allowed?** | Only with a waiver for one vulnerability in one image, with an end date. There are none by default. | It's easy to review, expires by itself and doesn't apply to other images. |
+| **How old can a scan be?** | 24 hours | New vulnerabilities are found all the time. Pick a limit that fits how often you deploy. |
+| **What if there's nothing to scan?** | It's blocked | For an image built from `scratch`, Trivy exited with 0 and left out `Results`. That isn't the same as finding no vulnerabilities. |
+
+A promotion more than 24 hours after the scan needs a new one. Use a scheduled platform workflow to scan released digests again and attach new signed results. **That workflow signs with its own identity, so add that identity to the trusted signers.** The deploy workflow also needs to verify it separately, because the example in this page only accepts one signer.
+
+For images built for several platforms, the reported digest can be the **index** that covers all of them. In the lab, Trivy reported the index digest that it was given. By default, Trivy only scans the `linux/amd64` image. Use `--platform` to scan every platform you deploy to.
+
+</Block>
+
+<Block id="th-signing" title="2.6 What a signature proves, and who made it" toc="2.6 Signing and identity">
+
+A signature shows who signed an exact digest, and that its contents haven't changed. **It doesn't mean the image is safe.** In the lab, an image with a valid signature is still blocked because it has Critical vulnerabilities.
+
+| | Keyless signing in GitHub Actions | A key in a KMS |
+| --- | --- | --- |
+| **Who signed it?** | The certificate names the workflow | Anyone who can use the key |
+| **Key management** | No long-lived key to store | You control access, rotation and revocation |
+| **Best for** | Workflows on GitHub | Systems that can't use keyless signing, or have strict key rules |
+
+<Note title="Public signing logs">
+
+By default, keyless signing uses Sigstore's **public, permanent** log. It records the signing certificate, which includes the names of your repo and workflow. For private projects, check with your security team first. You could run your own Sigstore services, use keys in a KMS, or use [GitHub artifact attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations). For private repos, GitHub uses its own Sigstore service, which doesn't have a transparency log. If you use attestations, replace `cosign-installer` in `required_actions`, and update the signing and verification steps.
+
+</Note>
+
+**Attach the scan result first, and sign last.** `cosign attest` creates a signed statement that links the scan result to the image's digest, and `cosign sign` signs the image. If attaching the scan fails, the image is never signed.
+
+**SLSA** is a framework for describing how well a build is protected. GitHub says that its artifact attestations alone provide SLSA v1.0 Build Level 2. Combining them with a shared reusable workflow can help you reach Build Level 3. This page signs with Cosign, so don't claim a SLSA level from this design alone.
+
+<Note title="Unsure">
+
+Sigstore's docs say that the certificate uses `https://github.com/` followed by GitHub's `job_workflow_ref`. This page assumes that calling a workflow by commit makes that value end in `@` and the commit SHA. GitHub's docs only show an example that uses a branch. Sign a test image and check the certificate before you set `trusted_signers`.
+
+</Note>
+
+</Block>
+
+<Block id="th-github" title="2.7 Start with GitHub's own controls" toc="2.7 GitHub's controls">
+
+GitHub can block an action **when a workflow tries to use it**, which a PR check can't do. Use its controls first, then use OPA for the rest:
+
+| GitHub control | What it does | What OPA adds |
+| --- | --- | --- |
+| **Allowed actions and reusable workflows** | Allows only the ones you choose. You can also approve exact commits. | The same list checked on PRs, with tests and clear reasons. It also checks composite actions in the repo. |
+| **Require full-length commit SHAs** | Blocks actions pinned to a tag or branch. Reusable workflows can still use a tag. | Requires a commit your team has **reviewed**, including for reusable workflows |
+| **Required workflows in organization or enterprise rulesets** | Runs the central check on PRs. Rulesets also have an **Evaluate** mode for testing. | The rules that the workflow runs |
+| **Environment protection rules** | Approvals, wait timers, branch limits and custom rules | The decision for a custom rule |
+| **OIDC claims** | Lets your cloud provider limit access using claims such as `job_workflow_ref` | Nothing. Keep this rule with your cloud provider. |
+
+A workflow required by a ruleset must use `pull_request`, `pull_request_target` or `merge_group`. GitHub ignores any filters on those events, such as `paths`, so it always runs. Be careful with `pull_request_target`, because it can give code from a pull request access to secrets. This page doesn't use it.
+
+GitHub's docs also describe a dependency lockfile for workflows, which can record each action's exact commit. `actions.rego` doesn't read that file, so it still needs the full SHA in the workflow.
+
+</Block>
+
+<Block id="th-operate" title="2.8 Managing policies across an organization" toc="2.8 Managing policies">
+
+Treat policies like production code, because **anyone who can change them can approve a release**.
+
+- **Ownership:** keep policies and data in a protected repo, and require a review from its owners. The security team should approve waivers.
+- **Testing:** check both allowed and denied cases, including missing evidence and settings. Use `opa test --coverage` to find rules that aren't tested.
+- **Versions:** the workflows use one reviewed policy commit. You could also share policies as bundles through an OCI registry, using `conftest push` and `conftest pull`. OPA servers can download bundles and check their signatures.
+- **Audit:** save the evidence, decision, policy commit and image digest. OPA servers can send decision logs to another system.
+- **Emergencies:** decide who can override a rule, for how long and how it's recorded. Don't turn off the policy for everyone.
+- **Measurement:** track how often each rule blocks something, false alarms, active waivers and how long Critical vulnerabilities take to fix.
+
+</Block>
+
+<Block id="th-proscons" title="2.9 Problems it solves, pros and cons" toc="2.9 Pros and cons">
+
+**Without shared policies,** every repo can use different actions and severity rules. Teams find out late that a release isn't allowed, and it's hard to show auditors which rules were followed. OPA gives teams the same rules, quick feedback and decisions that can be tested.
+
+<Fit>
+<Pros>
+
+- The same tested rules can be used in different places.
+- Policies are reviewed and versioned like code.
+- You can replace a scanner by changing how its report is converted (`evidence.sh`), not the policy. You'd also need to update the approved and required actions.
+- A denied release comes with clear reasons.
+
+</Pros>
+<Cons>
+
+- Rego takes time to learn, and some mistakes silently allow things ([2.4](#th-rego)).
+- OPA relies on the evidence it's given. If that can be faked, the decision can't be trusted.
+- The platform team has to maintain the policies, workflows and waivers.
+- Strict rules can block urgent fixes, so you need a controlled emergency process.
+
+</Cons>
+</Fit>
+
+</Block>
+
+</Part>
+
+<Part level={3} id="impl" title="Implementation">
+
+You can do [3.1](#im-setup) to [3.7](#im-samples) **before you have any of the actions**, because sample evidence takes their place. [3.8](#im-scan) and [3.9](#im-sign) then use real tools on your laptop. [3.10](#im-github) and [3.11](#im-cluster) show how the same policies would fit into GitHub and a cluster.
+
+<Block id="im-setup" title="3.1 Set up the lab" toc="3.1 Set up">
+
+You need Linux, Bash, Docker and `jq`. For the real scans, allow at least 3 GB of free disk space: Trivy's database alone used 1.8 GB. Use a folder in your home directory, because Docker from snap can't read `/tmp`.
+
+```bash
+mkdir -p ~/opa-cicd-lab/{policy,data,workflows,scripts} && cd ~/opa-cicd-lab
+```
+
+Save each file below at the path shown above its code. By the end, you'll have:
+
+```text
+opa-cicd-lab/
+  policy/       # rules, and their tests
+  data/         # approved actions, limits, trusted signers and waivers
+  workflows/    # example workflows to check
+  scripts/      # used by both the lab and CI
+  samples.sh    # makes sample evidence
+```
+
+For real use, `policy/`, `data/`, `scripts/` and `workflows/app-bad.yml` would go in `acme/platform-policies`. The other platform workflows would go in `acme/platform-workflows/.github/workflows/`.
+
+This script creates a small command for each tool. Each command runs a container image pinned by digest:
+
+```bash title="setup-tools.sh"
+#!/usr/bin/env bash
+# Write bin/NAME for each tool. Each one runs from a container image pinned by digest.
+set -euo pipefail
+mkdir -p bin cache
+
+wrap() { # wrap NAME IMAGE
+  cat > "bin/$1" <<EOF
+#!/usr/bin/env bash
+exec docker run --rm -i --network host --user "\$(id -u):\$(id -g)" \\
+  -v "\$LAB:\$LAB" -w "\$PWD" -e HOME="\$LAB/cache" -e COSIGN_PASSWORD \\
+  $2 "\$@"
+EOF
+  chmod +x "bin/$1"
+}
+
+wrap opa      openpolicyagent/opa:1.23.0@sha256:e9feba5a5a7c563f8f2f99a14561f0eb828a49b952ef1f4be1a7a8260c7341c0
+wrap conftest openpolicyagent/conftest:v0.71.1@sha256:0e77cdf7c1fcde035f3c579e4aaa6664ee2a8be5777eaa9af9f520cdd02280c0
+wrap trivy    aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+wrap cosign   gcr.io/projectsigstore/cosign:v3.1.6@sha256:7d08ec40d6f6fd9ced81a498c367ee6d4dd90d73218f58a791f78661bdbef769
+```
+
+```bash
+chmod +x setup-tools.sh && ./setup-tools.sh
+export LAB="$PWD" PATH="$PWD/bin:$PATH"
+opa version | head -1
+conftest --version | head -1
+```
+
+```text output
+Version: 1.23.0
+Conftest: v0.71.1
+```
+
+`LAB` must be set in every terminal you use for the lab.
+
+</Block>
+
+<Block id="im-workflow" title="3.2 Policies for workflow files" toc="3.2 Workflow policies">
+
+This file lists the approved actions. Each commit has a comment with its version, but only the commit is checked:
+
+```yaml title="data/actions.yaml"
+# The actions and reusable workflows that workflows may use, and the commits that the
+# platform team has reviewed. Everything else is denied.
+approved_actions:
+  actions/checkout:
+    - "3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
+  docker/login-action:
+    - "8aa5831fb8d48d8f76594c7ddde61ae58019f550" # v4.8.0
+  docker/build-push-action:
+    - "c3c9e263c25d99ce0380d002d59b67737d91b0dc" # v7.4.0
+  aquasecurity/trivy-action:
+    - "ed142fd0673e97e23eac54620cfb913e5ce36c25" # v0.36.0
+  open-policy-agent/setup-opa:
+    - "b2b258e089860efaadaaf71bf6e3aecb4a3eeff1" # v2.4.0
+  sigstore/cosign-installer:
+    - "881c63bd87e38389154debd8331404ce7ca8a3ab" # v4.1.4
+  # Placeholders: the reviewed commit of your platform team's workflows.
+  acme/platform-workflows/.github/workflows/secure-release.yml:
+    - "1111111111111111111111111111111111111111"
+  acme/platform-workflows/.github/workflows/secure-deploy.yml:
+    - "1111111111111111111111111111111111111111"
+
+# What the platform's release workflow must use, in this order.
+required_actions:
+  - aquasecurity/trivy-action # scan
+  - open-policy-agent/setup-opa # check the severity
+  - sigstore/cosign-installer # sign
+```
+
+**Policy 1: only approved actions.** It also checks calls to reusable workflows and the steps inside composite actions:
+
+```rego title="policy/actions.rego"
+# Every workflow: only approved actions, each pinned to an approved commit.
+package actions
+
+import future.keywords.not
+
+deny contains msg if {
+	some ref in uses
+	not startswith(ref, "./") # usually this repo's own action, but see section 2.3
+	not approved(ref)
+	msg := sprintf("%s isn't an approved action pinned to an approved commit", [ref])
+}
+
+# Anything that doesn't match exactly isn't approved: tags, branches, docker:// images.
+approved(ref) if {
+	[name, commit] := split(ref, "@")
+	commit in data.approved_actions[name]
+}
+
+uses contains step.uses if {
+	some job in input.jobs
+	some step in job.steps
+}
+
+# A job that calls a reusable workflow.
+uses contains job.uses if some job in input.jobs
+
+# The steps of a composite action (action.yml).
+uses contains step.uses if some step in input.runs.steps
+```
+
+**Policy 2: app repos must use the platform's workflow to deploy.** A job that calls a reusable workflow can't set `environment`. So if a job in an app repo sets it, that job is deploying with its own steps:
+
+```rego title="policy/caller.rego"
+# App repos: production deployments go through the platform's reusable workflows.
+package caller
+
+# A job that calls a reusable workflow can't set `environment`. So any job here that sets it
+# deploys with its own steps.
+deny contains msg if {
+	some name, job in input.jobs
+	"environment" in object.keys(job)
+	msg := sprintf("job %s deploys with its own steps; call the platform's deploy workflow instead", [name])
+}
+```
+
+**Policy 3: the platform's release workflow must scan, check and sign, in that order.** Run this one only on the platform's workflow:
+
+```rego title="policy/platform.rego"
+# The platform's release workflow: it must scan, check the severity and sign, in that order.
+package platform
+
+import future.keywords.not
+
+# The message is fixed text on purpose. If it used data.required_actions and that setting was
+# missing, the message would be undefined and this rule would pass.
+deny contains "one job must run every action in required_actions, in that order" if {
+	not required_steps_run
+}
+
+required_steps_run if {
+	count(data.required_actions) > 0
+	some job in input.jobs
+	required_in(job) == data.required_actions
+}
+
+# The required actions that a job uses, in the order it runs them.
+required_in(job) := [name |
+	some step in job.steps
+	name := split(step.uses, "@")[0]
+	name in data.required_actions
+]
+
+# `if` could skip the job or one of its steps, and `continue-on-error` could hide a failure.
+deny contains msg if {
+	some name, job in input.jobs
+	count(required_in(job)) > 0
+	some part in array.concat([job], job.steps)
+	some key in ["if", "continue-on-error"]
+	key in object.keys(part)
+	msg := sprintf("job %s: remove `%s`, because it could skip a check or hide its failure", [name, key])
+}
+```
+
+</Block>
+
+<Block id="im-files" title="3.3 Try them on a good and a bad workflow" toc="3.3 Good and bad workflows">
+
+```yaml title="workflows/app-good.yml"
+# An app repo: it calls the platform's release workflow and has no release steps of its own.
+name: release
+on:
+  push:
+    branches: [main]
+permissions: {}
+jobs:
+  release:
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    uses: acme/platform-workflows/.github/workflows/secure-release.yml@1111111111111111111111111111111111111111
+    with:
+      image: ghcr.io/acme/notification-service
+```
+
+```yaml title="workflows/app-bad.yml"
+# An app repo that skips the platform's workflow.
+name: deploy
+on:
+  push:
+    branches: [main]
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    environment: production
+    steps:
+      - uses: actions/checkout@v7 # approved action, but a tag can be moved
+      - uses: some-vendor/quick-deploy@0123456789abcdef0123456789abcdef01234567 # not approved
+      - run: kubectl apply -f k8s/
+```
+
+```bash
+check() {
+  conftest test --no-color --policy policy --data data \
+    --namespace actions --namespace caller "$@"
+}
+check workflows/app-good.yml
+check workflows/app-bad.yml
+```
+
+```text output
+2 tests, 2 passed, 0 warnings, 0 failures, 0 exceptions
+FAIL - workflows/app-bad.yml - actions - actions/checkout@v7 isn't an approved action pinned to an approved commit
+FAIL - workflows/app-bad.yml - actions - some-vendor/quick-deploy@0123456789abcdef0123456789abcdef01234567 isn't an approved action pinned to an approved commit
+FAIL - workflows/app-bad.yml - caller - job deploy deploys with its own steps; call the platform's deploy workflow instead
+
+3 tests, 0 passed, 0 warnings, 3 failures, 0 exceptions
+```
+
+The first command exits with 0, and the second with 1. `actions/checkout` is approved, but it's blocked because it uses a tag. `caller` blocks the deployment job.
+
+</Block>
+
+<Block id="im-release" title="3.4 Policies for releases" toc="3.4 Release policies">
+
+These files contain the settings. Each has one job, so changes are easy to review:
+
+```yaml title="data/release.yaml"
+# Everything except CRITICAL.
+allowed_severities: [HIGH, MEDIUM, LOW, UNKNOWN]
+
+max_scan_age_hours: 24
+
+# Who may sign: the exact workflow and commit in the signing certificate (placeholder).
+trusted_signers:
+  - https://github.com/acme/platform-workflows/.github/workflows/secure-release.yml@1111111111111111111111111111111111111111
+  # Only for this lab, which signs with a local key. Remove it for real use.
+  - lab-key
+```
+
+```yaml title="data/waivers.yaml"
+# Empty means no exceptions: no Critical vulnerabilities at all. An exception looks like this:
+#   - id: CVE-YYYY-NNNNN
+#     image: ghcr.io/acme/notification-service
+#     expires: "2026-12-15T00:00:00Z"
+#     reason: No fix yet, and the vulnerable code isn't used
+#     approved_by: security-team
+waivers: []
+```
+
+**Policy 4: no Critical vulnerabilities.** This runs before signing, and again before each deployment:
+
+```rego title="policy/vulnerabilities.rego"
+# Is the scan of this image good enough? Checked before signing, and again before deploying.
+package vulnerabilities
+
+# Without this import, `not` lets missing values through (section 2.4).
+import future.keywords.not
+
+default allow := false
+
+allow if count(reasons) == 0
+
+reasons contains "the scan isn't for this image digest" if not scan_matches_image
+
+scan_matches_image if {
+	regex.match(`^sha256:[0-9a-f]{64}$`, input.image.digest)
+	input.scan.image_digest == input.image.digest
+}
+
+reasons contains "the scan is missing, too old or dated in the future" if not recent_scan
+
+recent_scan if {
+	age := time.now_ns() - time.parse_rfc3339_ns(input.scan.finished_at)
+	age >= 0
+	age <= ((data.max_scan_age_hours * 60) * 60) * 1000000000
+}
+
+reasons contains "the scan has no list of findings" if not is_array(input.scan.findings)
+
+# A list of allowed severities is safer than a list of blocked ones. A severity that's
+# missing, misspelled or new to us is denied.
+reasons contains msg if {
+	some finding in input.scan.findings
+	not finding.severity in data.allowed_severities
+	not waived(finding)
+
+	# If any value here were undefined, the whole rule would be too, and the finding would
+	# pass. object.get prevents that.
+	msg := sprintf("%s: %s in %s (fixed in: %s)", [
+		object.get(finding, "severity", "no severity"),
+		object.get(finding, "id", "unknown ID"),
+		object.get(finding, "package", "unknown package"),
+		object.get(finding, "fixed_version", "no fix listed"),
+	])
+}
+
+# One vulnerability, in one image, until a set date.
+waived(finding) if {
+	some waiver in data.waivers
+	waiver.id == finding.id
+	waiver.image == input.image.name
+	time.now_ns() < time.parse_rfc3339_ns(waiver.expires)
+}
+```
+
+**Policy 5: a good scan and a trusted signature.** This runs before each deployment:
+
+```rego title="policy/release.rego"
+# May this image be deployed? It needs a good scan and a signature from a trusted workflow.
+package release
+
+import data.vulnerabilities
+import future.keywords.not
+
+default allow := false
+
+# Both must be true. If the vulnerabilities policy isn't loaded, the answer is still no.
+allow if {
+	vulnerabilities.allow
+	trusted_signature
+}
+
+# OPA doesn't check the signature itself. Cosign does that first, and this checks the result.
+trusted_signature if {
+	input.signature.verified == true
+	input.signature.image_digest == input.image.digest
+	input.signature.identity in data.trusted_signers
+}
+
+# Why it was denied. These only explain the result; `allow` decides it.
+reasons contains msg if some msg in vulnerabilities.reasons
+
+reasons contains "the vulnerability check didn't pass" if not vulnerabilities.allow
+
+reasons contains "the image isn't signed by a trusted workflow" if not trusted_signature
+```
+
+The policies expect evidence in the format below. **This format lets you start without a scanner or signing.** Later, scripts create the same format from the real results, so the policies don't change:
+
+```json title="Evidence format"
+{
+  "image": {"name": "ghcr.io/acme/app", "digest": "sha256:…"},
+  "scan": {
+    "tool": "which scanner",
+    "finished_at": "2026-11-30T15:33:42Z",
+    "image_digest": "sha256:…",
+    "findings": [
+      {"id": "CVE-…", "severity": "HIGH", "package": "libfoo", "fixed_version": "1.2.4"}
+    ]
+  },
+  "signature": {
+    "verified": true,
+    "identity": "the workflow that signed it",
+    "image_digest": "sha256:…"
+  }
+}
+```
+
+<Note title="Never accept evidence from the app team">
+
+OPA can't tell whether `"verified": true` is real. Only a script in the platform's workflow or decision service should create this file, after Cosign has verified the signature. Never accept one uploaded by the app's workflow.
+
+</Note>
+
+</Block>
+
+<Block id="im-tests" title="3.5 Test the policies" toc="3.5 Test the policies">
+
+Many of these tests check what happens when something is missing, because that's how a policy can accidentally allow a release.
+
+```rego title="policy/actions_test.rego"
+package actions_test
+
+import data.actions
+
+approved := {"actions/checkout": ["3d3c42e5aac5ba805825da76410c181273ba90b1"]}
+
+denials(uses) := result if {
+	result := count(actions.deny) with input as {"jobs": {"build": {"steps": [{"uses": uses}]}}}
+		with data.approved_actions as approved
+}
+
+test_approved_commit_passes if denials("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1") == 0
+
+test_local_action_passes if denials("./.github/actions/setup") == 0
+
+test_tag_fails if denials("actions/checkout@v7") == 1
+
+test_other_commit_fails if denials("actions/checkout@0000000000000000000000000000000000000000") == 1
+
+test_no_version_fails if denials("actions/checkout") == 1
+
+test_unknown_action_fails if denials("someone/deploy@3d3c42e5aac5ba805825da76410c181273ba90b1") == 1
+
+test_docker_image_fails if denials("docker://alpine:3.22") == 1
+
+test_reusable_workflow_is_checked if {
+	count(actions.deny) == 1 with input as {"jobs": {"release": {"uses": "someone/repo/.github/workflows/x.yml@main"}}}
+		with data.approved_actions as approved
+}
+
+test_composite_action_is_checked if {
+	count(actions.deny) == 1 with input as {"runs": {"steps": [{"uses": "someone/action@v1"}]}}
+		with data.approved_actions as approved
+}
+
+test_missing_list_fails if {
+	count(actions.deny) == 1 with input as {"jobs": {"build": {"steps": [{"uses": "actions/checkout@v7"}]}}}
+		with data.approved_actions as {}
+}
+```
+
+```rego title="policy/caller_test.rego"
+package caller_test
+
+import data.caller
+
+test_calling_the_platform_passes if {
+	count(caller.deny) == 0 with input as {"jobs": {"release": {"uses": "acme/platform-workflows/.github/workflows/secure-release.yml@1"}}}
+}
+
+test_own_deploy_job_fails if {
+	count(caller.deny) == 1 with input as {"jobs": {"deploy": {"environment": "production", "steps": [{"run": "kubectl apply -f k8s/"}]}}}
+}
+
+test_environment_with_a_url_fails if {
+	count(caller.deny) == 1 with input as {"jobs": {"deploy": {"environment": {"name": "production", "url": "https://example.com"}, "steps": []}}}
+}
+```
+
+```rego title="policy/platform_test.rego"
+package platform_test
+
+import data.platform
+
+required := ["org/scan", "org/opa", "org/sign"]
+
+scan := {"uses": "org/scan@1"}
+
+gate := {"uses": "org/opa@1"}
+
+sign := {"uses": "org/sign@1"}
+
+denials(job) := result if {
+	result := count(platform.deny) with input as {"jobs": {"release": job}}
+		with data.required_actions as required
+}
+
+test_right_order_passes if denials({"steps": [{"run": "make"}, scan, {"run": "x"}, gate, sign]}) == 0
+
+test_missing_scan_fails if denials({"steps": [gate, sign]}) == 1
+
+test_signing_before_the_check_fails if denials({"steps": [scan, sign, gate]}) == 1
+
+test_no_jobs_fails if {
+	count(platform.deny) == 1 with input as {} with data.required_actions as required
+}
+
+test_split_across_jobs_fails if {
+	count(platform.deny) == 1 with input as {"jobs": {"a": {"steps": [scan]}, "b": {"steps": [gate, sign]}}}
+		with data.required_actions as required
+}
+
+test_continue_on_error_fails if {
+	denials({"steps": [object.union(scan, {"continue-on-error": true}), gate, sign]}) == 1
+}
+
+test_if_on_a_step_fails if denials({"steps": [scan, object.union(gate, {"if": "false"}), sign]}) == 1
+
+test_if_on_the_job_fails if denials({"if": "always()", "steps": [scan, gate, sign]}) == 1
+
+test_empty_list_fails if {
+	count(platform.deny) == 1 with input as {"jobs": {"release": {"steps": [scan]}}}
+		with data.required_actions as []
+}
+```
+
+```rego title="policy/vulnerabilities_test.rego"
+package vulnerabilities_test
+
+import data.vulnerabilities
+
+digest := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+now := time.parse_rfc3339_ns("2026-11-30T12:00:00Z")
+
+critical := {"id": "SAMPLE-1", "severity": "CRITICAL", "package": "openssl", "fixed_version": "3.5.9"}
+
+evidence(findings) := {
+	"image": {"name": "registry.example.com/app", "digest": digest},
+	"scan": {"image_digest": digest, "finished_at": "2026-11-30T11:00:00Z", "findings": findings},
+}
+
+allowed(doc, waivers) := result if {
+	result := vulnerabilities.allow with input as doc
+		with time.now_ns as now
+		with data.allowed_severities as ["HIGH", "MEDIUM", "LOW", "UNKNOWN"]
+		with data.max_scan_age_hours as 24
+		with data.waivers as waivers
+}
+
+waiver := {"id": "SAMPLE-1", "image": "registry.example.com/app", "expires": "2026-12-15T00:00:00Z"}
+
+test_no_findings_passes if allowed(evidence([]), [])
+
+test_high_passes if allowed(evidence([object.union(critical, {"severity": "HIGH"})]), [])
+
+test_critical_fails if not allowed(evidence([critical]), [])
+
+test_one_critical_among_others_fails if {
+	not allowed(evidence([object.union(critical, {"severity": "LOW"}), critical]), [])
+}
+
+# Unexpected severities are denied too.
+test_lowercase_severity_fails if not allowed(evidence([object.union(critical, {"severity": "critical"})]), [])
+
+test_finding_with_no_fields_fails if not allowed(evidence([{}]), [])
+
+# Missing or wrong evidence.
+test_no_evidence_fails if not allowed({}, [])
+
+test_no_list_of_findings_fails if not allowed(json.remove(evidence([]), ["scan/findings"]), [])
+
+test_scan_of_another_image_fails if {
+	other := {"scan": {"image_digest": replace(digest, "a", "b")}}
+	not allowed(object.union(evidence([]), other), [])
+}
+
+test_tag_instead_of_digest_fails if {
+	tag := {"image": {"digest": "latest"}, "scan": {"image_digest": "latest"}}
+	not allowed(object.union(evidence([]), tag), [])
+}
+
+test_old_scan_fails if {
+	not allowed(object.union(evidence([]), {"scan": {"finished_at": "2026-11-29T11:59:59Z"}}), [])
+}
+
+test_future_scan_fails if {
+	not allowed(object.union(evidence([]), {"scan": {"finished_at": "2026-12-01T00:00:00Z"}}), [])
+}
+
+test_unreadable_date_fails if {
+	not allowed(object.union(evidence([]), {"scan": {"finished_at": "yesterday"}}), [])
+}
+
+# Waivers.
+test_waiver_passes if allowed(evidence([critical]), [waiver])
+
+test_expired_waiver_fails if {
+	not allowed(evidence([critical]), [object.union(waiver, {"expires": "2026-11-30T11:59:59Z"})])
+}
+
+test_waiver_without_an_end_date_fails if {
+	not allowed(evidence([critical]), [object.remove(waiver, ["expires"])])
+}
+
+test_waiver_for_another_image_fails if {
+	not allowed(evidence([critical]), [object.union(waiver, {"image": "registry.example.com/other"})])
+}
+
+# Missing settings, one at a time.
+test_no_allowed_severities_fails if {
+	not vulnerabilities.allow with input as evidence([critical])
+		with time.now_ns as now
+		with data.allowed_severities as null
+		with data.max_scan_age_hours as 24
+		with data.waivers as []
+}
+
+test_no_maximum_age_fails if {
+	not vulnerabilities.allow with input as evidence([])
+		with time.now_ns as now
+		with data.allowed_severities as ["HIGH"]
+		with data.max_scan_age_hours as null
+		with data.waivers as []
+}
+```
+
+```rego title="policy/release_test.rego"
+package release_test
+
+import data.release
+
+digest := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+signer := "https://github.com/acme/platform-workflows/.github/workflows/secure-release.yml@1"
+
+good := {"verified": true, "identity": signer, "image_digest": digest}
+
+allowed(signature, scan_ok) := result if {
+	result := release.allow with input as {"image": {"digest": digest}, "signature": signature}
+		with data.trusted_signers as [signer]
+		with data.vulnerabilities.allow as scan_ok
+}
+
+test_good_scan_and_signature_pass if allowed(good, true)
+
+test_bad_scan_fails if not allowed(good, false)
+
+test_no_signature_fails if not allowed({}, true)
+
+test_unverified_signature_fails if not allowed(object.union(good, {"verified": false}), true)
+
+test_text_instead_of_true_fails if not allowed(object.union(good, {"verified": "true"}), true)
+
+test_signature_for_another_image_fails if {
+	not allowed(object.union(good, {"image_digest": replace(digest, "a", "b")}), true)
+}
+
+test_app_repo_signature_fails if {
+	not allowed(object.union(good, {"identity": "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main"}), true)
+}
+
+# The right workflow, but a commit that hasn't been reviewed.
+test_other_commit_of_the_workflow_fails if {
+	not allowed(object.union(good, {"identity": concat("", [signer, "2"])}), true)
+}
+
+test_no_trusted_signers_fails if {
+	not release.allow with input as {"image": {"digest": digest}, "signature": good}
+		with data.trusted_signers as []
+		with data.vulnerabilities.allow as true
+}
+
+# The reasons explain each part that failed.
+test_reasons_cover_the_scan_and_the_signature if {
+	release.reasons == {"too old", "the vulnerability check didn't pass", "the image isn't signed by a trusted workflow"} with input as {}
+		with data.vulnerabilities.reasons as {"too old"}
+		with data.vulnerabilities.allow as false
+}
+```
+
+```bash
+opa check --strict policy data
+opa test policy data
+opa test --coverage --format=json policy data | jq '.coverage'
+```
+
+```text output
+PASS: 51/51
+100
+```
+
+`opa check` prints nothing when everything is OK. Now see why the import matters: remove it from a copy of the policies, then run the tests again.
+
+```bash
+cp -r policy policy-no-import
+sed -i '/import future.keywords.not/d' policy-no-import/*.rego
+opa test policy-no-import data
+```
+
+```text output
+policy-no-import/vulnerabilities_test.rego:39:
+data.vulnerabilities_test.test_finding_with_no_fields_fails: FAIL (264.126µs)
+policy-no-import/vulnerabilities_test.rego:44:
+data.vulnerabilities_test.test_no_list_of_findings_fails: FAIL (377.343µs)
+--------------------------------------------------------------------------------
+PASS: 49/51
+FAIL: 2/51
+```
+
+Both failing tests describe something unsafe that the changed policy would **allow**.
+
+</Block>
+
+<Block id="im-scripts" title="3.6 Scripts for the lab and CI" toc="3.6 Scripts">
+
+**`evidence.sh`** turns Trivy's report into the evidence format. If you change scanner, this is where you convert its report. It stops if Trivy found nothing to scan:
+
+```bash title="scripts/evidence.sh"
+#!/usr/bin/env bash
+# Turn Trivy's report into the evidence that the policies check.
+# usage: evidence.sh IMAGE DIGEST SCAN_FILE [SIGNER]
+# Only pass SIGNER after Cosign has verified the signature (verify.sh does this).
+set -euo pipefail
+
+jq --arg image "$1" --arg digest "$2" --arg signer "${4:-}" '
+  .scanner.result as $scan
+  # Trivy leaves Results out when it finds nothing to scan. That is not a pass.
+  | if ($scan.Results | type) != "array" then error("Trivy found nothing to scan in this image") else . end
+  | {
+      image: {name: $image, digest: $digest},
+      scan: {
+        tool: .scanner.uri,
+        finished_at: .metadata.scanFinishedOn,
+        image_digest: ($scan.Metadata.RepoDigests[0] | split("@")[1]),
+        findings: [
+          $scan.Results[].Vulnerabilities[]?
+          | {id: .VulnerabilityID, severity: .Severity, package: .PkgName,
+             fixed_version: (.FixedVersion // "no fix yet")}
+        ]
+      }
+    }
+  | if $signer == "" then . else
+      .signature = {verified: true, identity: $signer, image_digest: $digest}
+    end
+' "$3"
+```
+
+**`gate.sh`** asks OPA for a decision. Only an exact `true` passes ([2.4](#th-rego)):
+
+```bash title="scripts/gate.sh"
+#!/usr/bin/env bash
+# Ask OPA for a decision.
+# usage: gate.sh POLICY EVIDENCE_FILE   (POLICY is vulnerabilities or release)
+#
+# It passes only if OPA's answer is exactly `true`. An error, a typo, missing evidence or a
+# missing policy all fail. Don't use `opa eval --fail` for this: it also exits 0 when the
+# answer is `false`.
+set -euo pipefail
+policy=$1 evidence=$2
+root=$(cd "$(dirname "$0")/.." && pwd)
+
+ask() {
+  opa eval --format="$1" --data "$root/policy" --data "$root/data" --input "$evidence" "$2"
+}
+
+answer=$(ask raw "data.$policy.allow") || answer="an error"
+if [ "$answer" = "true" ]; then
+  echo "ALLOWED by the $policy policy"
+  exit 0
+fi
+
+echo "DENIED by the $policy policy (OPA's answer: ${answer:-nothing})"
+ask pretty "data.$policy.reasons" || true
+exit 1
+```
+
+**`verify.sh`** checks the signature and the signed scan result before creating the evidence for a deployment:
+
+```bash title="scripts/verify.sh"
+#!/usr/bin/env bash
+# Verify an image's signature and its signed scan result, then print the evidence for the
+# release policy. Any failed check stops the script.
+# usage: verify.sh IMAGE DIGEST SIGNER COSIGN_FLAGS...
+# COSIGN_FLAGS tell Cosign who must have signed it. SIGNER is that same identity.
+set -euo pipefail
+image=$1 digest=$2 signer=$3
+shift 3
+
+cosign verify "$@" "$image@$digest" > /dev/null
+
+# An image can have several scan results. Use the newest.
+scan=$(mktemp)
+trap 'unlink "$scan"' EXIT
+cosign verify-attestation --type vuln "$@" "$image@$digest" |
+  jq --slurp 'map(.payload | @base64d | fromjson | .predicate) | max_by(.metadata.scanFinishedOn)' > "$scan"
+
+"$(dirname "$0")/evidence.sh" "$image" "$digest" "$scan" "$signer"
+```
+
+```bash
+chmod +x scripts/*.sh
+```
+
+</Block>
+
+<Block id="im-samples" title="3.7 Try it without a scanner or signing" toc="3.7 Sample evidence">
+
+This script creates one good example and six bad ones:
+
+```bash title="samples.sh"
+#!/usr/bin/env bash
+# Write sample evidence, to try the release policy before you have a scanner or signing.
+# The scan date is now, because the policy rejects old scans.
+set -euo pipefail
+mkdir -p samples
+digest=sha256:$(printf 'sample app' | sha256sum | cut -d' ' -f1)
+
+jq -n --arg digest "$digest" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{
+  image: {name: "ghcr.io/acme/notification-service", digest: $digest},
+  scan: {
+    tool: "sample",
+    finished_at: $now,
+    image_digest: $digest,
+    findings: [{id: "SAMPLE-1", severity: "HIGH", package: "libfoo", fixed_version: "1.2.4"}]
+  },
+  signature: {
+    verified: true,
+    identity: "https://github.com/acme/platform-workflows/.github/workflows/secure-release.yml@1111111111111111111111111111111111111111",
+    image_digest: $digest
+  }
+}' > samples/good.json
+
+change() { jq "$2" samples/good.json > "samples/$1.json"; }
+change critical     '.scan.findings += [{id: "SAMPLE-2", severity: "CRITICAL", package: "libbar", fixed_version: "2.0.1"}]'
+change unsigned     'del(.signature)'
+change wrong-signer '.signature.identity = "https://github.com/acme/app/.github/workflows/build.yml@refs/heads/main"'
+change old-scan     '.scan.finished_at = "2026-01-01T00:00:00Z"'
+change no-findings  'del(.scan.findings)'
+change empty        '{}'
+```
+
+```bash
+chmod +x samples.sh && ./samples.sh
+for sample in good critical unsigned wrong-signer old-scan no-findings empty; do
+  echo "--- $sample"
+  scripts/gate.sh release "samples/$sample.json" || true
+done
+```
+
+```text output
+--- good
+ALLOWED by the release policy
+--- critical
+DENIED by the release policy (OPA's answer: false)
+[
+  "CRITICAL: SAMPLE-2 in libbar (fixed in: 2.0.1)",
+  "the vulnerability check didn't pass"
+]
+--- unsigned
+DENIED by the release policy (OPA's answer: false)
+[
+  "the image isn't signed by a trusted workflow"
+]
+--- wrong-signer
+DENIED by the release policy (OPA's answer: false)
+[
+  "the image isn't signed by a trusted workflow"
+]
+--- old-scan
+DENIED by the release policy (OPA's answer: false)
+[
+  "the scan is missing, too old or dated in the future",
+  "the vulnerability check didn't pass"
+]
+--- no-findings
+DENIED by the release policy (OPA's answer: false)
+[
+  "the scan has no list of findings",
+  "the vulnerability check didn't pass"
+]
+--- empty
+DENIED by the release policy (OPA's answer: false)
+[
+  "the image isn't signed by a trusted workflow",
+  "the scan has no list of findings",
+  "the scan is missing, too old or dated in the future",
+  "the scan isn't for this image digest",
+  "the vulnerability check didn't pass"
+]
+```
+
+Only `good` is allowed. This shows that the policies make the right decisions before you choose any actions. **It doesn't show that a scan or signature is real.** That's what the next two steps do.
+
+**Try a waiver.** In `data/waivers.yaml`, replace `waivers: []` with this. If the date has passed, use a later one:
+
+```yaml title="data/waivers.yaml (temporary)"
+waivers:
+  - id: SAMPLE-2
+    image: ghcr.io/acme/notification-service
+    expires: "2030-01-01T00:00:00Z"
+    reason: Testing a waiver
+    approved_by: me
+```
+
+```bash
+scripts/gate.sh release samples/critical.json
+```
+
+```text output
+ALLOWED by the release policy
+```
+
+Change `expires` to a past date, and the image is blocked again. **Change it back to `waivers: []` before you continue.**
+
+</Block>
+
+<Block id="im-scan" title="3.8 Scan real images" toc="3.8 Real scans">
+
+Start a temporary registry. This gives you a current Alpine image and a very old Python image:
+
+```bash
+docker run -d --name opa-lab-registry -p 127.0.0.1:5005:5000 \
+  registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
+
+IMAGE=localhost:5005/demo-app
+push() { # push SOURCE TAG: pushes the image to the lab registry and prints its digest
+  docker pull -q "$1" > /dev/null
+  docker tag "$1" "$IMAGE:$2"
+  docker push "$IMAGE:$2" | sed -n 's/.*digest: \(sha256:[0-9a-f]*\).*/\1/p'
+}
+CLEAN=$(push alpine:3.23 clean)
+OLD=$(push python:3.4-alpine old)
+echo "$CLEAN"
+echo "$OLD"
+```
+
+Scan each image by digest. The first scan also downloads Trivy's database, which took about 30 seconds in this test:
+
+```bash
+scan() { # scan DIGEST REPORT
+  trivy image --quiet --scanners vuln --config "" --ignorefile "" \
+    --format cosign-vuln --output "$2" "$IMAGE@$1"
+}
+scan "$CLEAN" scan-clean.json
+scan "$OLD" scan-old.json
+
+scripts/evidence.sh "$IMAGE" "$CLEAN" scan-clean.json > evidence-clean.json
+scripts/gate.sh vulnerabilities evidence-clean.json
+
+scripts/evidence.sh "$IMAGE" "$OLD" scan-old.json > evidence-old.json
+scripts/gate.sh vulnerabilities evidence-old.json
+```
+
+```text output
+ALLOWED by the vulnerabilities policy
+DENIED by the vulnerabilities policy (OPA's answer: false)
+[
+  "CRITICAL: CVE-2019-12900 in libbz2 (fixed in: 1.0.6-r7)",
+  "CRITICAL: CVE-2019-14697 in musl (fixed in: 1.1.20-r5)",
+  "CRITICAL: CVE-2019-14697 in musl-utils (fixed in: 1.1.20-r5)",
+  "CRITICAL: CVE-2019-8457 in sqlite-libs (fixed in: 3.28.0-r0)"
+]
+```
+
+The scan results change as Trivy's database is updated. If the Alpine image now has a Critical finding, use a newer Alpine version.
+
+**Now hide the Critical findings** the way an app team could. This scan runs in a folder with a `.trivyignore` file, and doesn't use `--config "" --ignorefile ""`:
+
+```bash
+mkdir -p app-repo && cd app-repo
+printf 'CVE-2019-12900\nCVE-2019-14697\nCVE-2019-8457\n' > .trivyignore
+trivy image --quiet --scanners vuln --format cosign-vuln --output hidden.json "$IMAGE@$OLD"
+cd ..
+
+criticals() {
+  jq '[.scanner.result.Results[]?.Vulnerabilities[]? | select(.Severity == "CRITICAL")] | length' "$1"
+}
+echo "ignoring the file:  $(criticals scan-old.json)"
+echo "using .trivyignore: $(criticals app-repo/hidden.json)"
+```
+
+```text output
+ignoring the file:  4
+using .trivyignore: 0
+```
+
+The report doesn't include the hidden findings, so **the policy would allow this image**. That's why the platform workflow keeps the app's code in a separate folder.
+
+</Block>
+
+<Block id="im-sign" title="3.9 Sign the images and check them before deployment" toc="3.9 Sign and verify">
+
+The lab signs with a local key and an **empty signing config**. That config has no public log or other signing service for Cosign to contact. Don't leave out `--signing-config` here, because Cosign could publish to the public log.
+
+```bash
+export COSIGN_PASSWORD="" # only for this throwaway key
+cosign generate-key-pair
+cosign signing-config create --out signing-config.json
+cat signing-config.json
+```
+
+```json title="signing-config.json (no service URLs)"
+{"mediaType":"application/vnd.dev.sigstore.signingconfig.v0.2+json","rekorTlogConfig":{},"tsaConfig":{}}
+```
+
+Attach the scan result, then sign. Next, verify both and ask the `release` policy for a decision:
+
+```bash
+sign() { # sign DIGEST REPORT
+  cosign attest --yes --key cosign.key --signing-config signing-config.json \
+    --type vuln --predicate "$2" "$IMAGE@$1" &&
+  cosign sign --yes --key cosign.key --signing-config signing-config.json "$IMAGE@$1"
+}
+deploy_check() { # deploy_check DIGEST [PUBLIC_KEY]
+  scripts/verify.sh "$IMAGE" "$1" lab-key \
+    --key "${2:-cosign.pub}" --insecure-ignore-tlog=true > evidence.json &&
+  scripts/gate.sh release evidence.json
+}
+
+sign "$CLEAN" scan-clean.json
+deploy_check "$CLEAN" 2> /dev/null
+```
+
+```text output
+ALLOWED by the release policy
+```
+
+`--insecure-ignore-tlog` is needed because these signatures aren't in a transparency log. Don't use it with keyless signing. Cosign's messages are hidden here with `2> /dev/null`, so leave that out if something goes wrong.
+
+Now try to get around the check:
+
+```bash
+echo "--- 1. Not signed"
+deploy_check "$OLD" 2>&1 | tail -1
+
+echo "--- 2. Critical vulnerabilities, but a valid signature"
+sign "$OLD" scan-old.json > /dev/null 2>&1
+deploy_check "$OLD" 2> /dev/null
+
+echo "--- 3. Signed with a different key"
+mkdir -p other-key && (cd other-key && cosign generate-key-pair > /dev/null 2>&1)
+deploy_check "$CLEAN" other-key/cosign.pub 2>&1 | tail -1
+
+echo "--- 4. A clean scan of a different image"
+scripts/evidence.sh "$IMAGE" "$OLD" scan-clean.json lab-key > evidence.json
+scripts/gate.sh release evidence.json
+
+echo "--- 5. A signer that isn't trusted"
+scripts/evidence.sh "$IMAGE" "$CLEAN" scan-clean.json "an app team's workflow" > evidence.json
+scripts/gate.sh release evidence.json
+```
+
+```text output
+--- 1. Not signed
+error during command execution: no signatures found
+--- 2. Critical vulnerabilities, but a valid signature
+DENIED by the release policy (OPA's answer: false)
+[
+  "CRITICAL: CVE-2019-12900 in libbz2 (fixed in: 1.0.6-r7)",
+  "CRITICAL: CVE-2019-14697 in musl (fixed in: 1.1.20-r5)",
+  "CRITICAL: CVE-2019-14697 in musl-utils (fixed in: 1.1.20-r5)",
+  "CRITICAL: CVE-2019-8457 in sqlite-libs (fixed in: 3.28.0-r0)",
+  "the vulnerability check didn't pass"
+]
+--- 3. Signed with a different key
+failed to verify signature: could not verify envelope: accepted signatures do not match threshold, Found: 0, Expected 1
+--- 4. A clean scan of a different image
+DENIED by the release policy (OPA's answer: false)
+[
+  "the scan isn't for this image digest",
+  "the vulnerability check didn't pass"
+]
+--- 5. A signer that isn't trusted
+DENIED by the release policy (OPA's answer: false)
+[
+  "the image isn't signed by a trusted workflow"
+]
+```
+
+Cosign stops 1 and 3, and OPA stops 2, 4 and 5. **Number 2 matters most:** its signature is valid, but the image is still blocked. Numbers 4 and 5 create the evidence directly to test the policy. In real use, only a trusted platform job can do that.
+
+</Block>
+
+<Block id="im-github" title="3.10 The GitHub workflows" toc="3.10 GitHub workflows">
+
+**The release workflow** uses your three required actions. It scans without making a decision, OPA checks the result, and only an allowed image is signed:
+
+```yaml title="workflows/secure-release.yml"
+# Lives in acme/platform-workflows. App repos call it and can't change its steps.
+name: secure-release
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: Image name without a tag, such as ghcr.io/acme/notification-service
+        required: true
+        type: string
+    outputs:
+      digest:
+        description: The digest of the image that passed and was signed
+        value: ${{ jobs.release.outputs.digest }}
+
+permissions: {}
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write # push the image, its signature and the scan result
+      id-token: write # keyless signing
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    env:
+      IMAGE: ${{ inputs.image }}
+    steps:
+      # The app's code stays in app/. Trivy reads .trivyignore and trivy.yaml from the folder
+      # it runs in, so it mustn't run in there.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: app
+          persist-credentials: false
+
+      # A private policy repo also needs a token, for example from a GitHub App.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: acme/platform-policies
+          ref: "2222222222222222222222222222222222222222" # placeholder: a reviewed commit
+          path: platform
+          persist-credentials: false
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: app
+          push: true
+          tags: ${{ inputs.image }}:${{ github.sha }}
+
+      # 1. Scan. It only writes a report: exit-code 0 leaves the decision to the policy.
+      - name: Scan the image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.76.2
+          image-ref: ${{ inputs.image }}@${{ steps.build.outputs.digest }}
+          scanners: vuln
+          format: cosign-vuln
+          output: scan.json
+          exit-code: "0"
+
+      # 2. Check the severity. This stops the job before anything is signed.
+      - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
+        with:
+          version: 1.23.0
+      - name: Check the scan against the policy
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          platform/scripts/evidence.sh "$IMAGE" "$DIGEST" scan.json > evidence.json
+          platform/scripts/gate.sh vulnerabilities evidence.json
+
+      # 3. Sign. Only images that passed get this far.
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+      - name: Sign the image and attach the scan result
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          cosign attest --yes --type vuln --predicate scan.json "$IMAGE@$DIGEST"
+          cosign sign --yes "$IMAGE@$DIGEST"
+```
+
+Check this file with the policies, then try breaking it:
+
+```bash
+platform_check() {
+  conftest test --no-color --policy policy --data data \
+    --namespace actions --namespace platform "$@"
+}
+platform_check workflows/secure-release.yml
+
+echo "--- use a different signing action"
+sed 's#sigstore/cosign-installer@#acme/other-signer@#' workflows/secure-release.yml |
+  platform_check --parser yaml -
+
+echo "--- ignore a failed scan"
+sed 's/^          exit-code: "0"/&\n        continue-on-error: true/' workflows/secure-release.yml |
+  platform_check --parser yaml -
+```
+
+```text output
+3 tests, 3 passed, 0 warnings, 0 failures, 0 exceptions
+--- use a different signing action
+FAIL - - actions - acme/other-signer@881c63bd87e38389154debd8331404ce7ca8a3ab isn't an approved action pinned to an approved commit
+FAIL - - platform - one job must run every action in required_actions, in that order
+
+3 tests, 1 passed, 0 warnings, 2 failures, 0 exceptions
+--- ignore a failed scan
+FAIL - - platform - job release: remove `continue-on-error`, because it could skip a check or hide its failure
+
+3 tests, 2 passed, 0 warnings, 1 failure, 0 exceptions
+```
+
+**The deploy workflow** checks the same image again. This matters when you promote it to QA or prod later:
+
+```yaml title="workflows/secure-deploy.yml"
+# Lives in acme/platform-workflows. It deploys one image digest to one environment, and can
+# run days after the release. It checks everything again, using today's policy.
+name: secure-deploy
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        required: true
+        type: string
+      digest:
+        required: true
+        type: string
+      environment:
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE: ${{ inputs.image }}
+      DIGEST: ${{ inputs.digest }}
+      # The exact workflow and commit that must have signed the image (placeholder commit).
+      SIGNER: https://github.com/acme/platform-workflows/.github/workflows/secure-release.yml@1111111111111111111111111111111111111111
+    steps:
+      # A private policy repo also needs a token, for example from a GitHub App.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: acme/platform-policies
+          ref: "2222222222222222222222222222222222222222" # placeholder: a reviewed commit
+          path: platform
+          persist-credentials: false
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
+        with:
+          version: 1.23.0
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      - name: Verify the signature and scan result, then ask OPA
+        run: |
+          platform/scripts/verify.sh "$IMAGE" "$DIGEST" "$SIGNER" \
+            --certificate-identity "$SIGNER" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            > evidence.json
+          platform/scripts/gate.sh release evidence.json
+
+      - name: Deploy this exact digest
+        run: echo "Deploy $IMAGE@$DIGEST here, for example by updating the GitOps repo"
+```
+
+An app repo would call it with the `digest` from `secure-release.yml`. For GitOps, the last step would update the image digest in your GitOps repo.
+
+**The central PR check** is the workflow your organization ruleset would require. It first makes sure that a bad workflow is blocked, then checks the repo. It also finds composite actions outside `.github`:
+
+```yaml title="workflows/workflow-policy.yml"
+# Lives in acme/platform-workflows. An organization ruleset requires it on every repo's PRs.
+name: workflow-policy
+
+on: [pull_request, merge_group]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    env:
+      CONFTEST_IMAGE: openpolicyagent/conftest:v0.71.1@sha256:0e77cdf7c1fcde035f3c579e4aaa6664ee2a8be5777eaa9af9f520cdd02280c0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: app
+          persist-credentials: false
+
+      # A private policy repo also needs a token, for example from a GitHub App.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: acme/platform-policies
+          ref: "2222222222222222222222222222222222222222" # placeholder: a reviewed commit
+          path: platform
+          persist-credentials: false
+
+      - name: Check this repo's workflows and actions
+        run: |
+          set -euo pipefail
+          check() {
+            docker run --rm -v "$PWD:/project:ro" "$CONFTEST_IMAGE" test --output github \
+              --policy platform/policy --data platform/data \
+              --namespace actions --namespace caller "$@"
+          }
+
+          # Conftest passes if the namespace is wrong or a policy is missing. So first make
+          # sure that a workflow we know is bad gets blocked.
+          if check platform/workflows/app-bad.yml > /dev/null; then
+            echo "::error::The policies didn't block a workflow that they should block"
+            exit 1
+          fi
+
+          mapfile -t files < <(find app -path app/.git -prune -o -type f \
+            \( -path 'app/.github/workflows/*.y*ml' -o -name action.yml -o -name action.yaml \) -print)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "This repo has no workflows or actions"
+            exit 0
+          fi
+          check "${files[@]}"
+```
+
+<Note title="Before you use these workflows">
+
+They passed the policy checks, and the script in the PR check was tested on its own. **The workflows haven't run on GitHub.** Before you use them:
+
+- **Placeholders:** replace `acme`, `1111…` and `2222…`.
+- **Private repos:** give the policy checkout a token that can read only that repo, and allow other repos to use your reusable workflows. Check the GitHub and registry permissions too.
+- **Test identity:** remove `lab-key` from `trusted_signers`.
+- **Signing identity:** sign a test image and check the certificate, as explained in [2.6](#th-signing).
+- **Network access:** Trivy, Cosign and the setup actions download files while they run. If your runners can't reach the internet, mirror those files and update the settings.
+
+</Note>
+
+**Update the commits in this order**, because some files refer to each other:
+
+<Steps>
+<Step title="Merge the release workflow">
+
+Merge any policy or script changes it needs first. Then update its `platform-policies` commit and merge `secure-release.yml`. Note the workflow's new commit.
+
+</Step>
+<Step title="Approve it in the policy repo">
+
+Add that commit to `approved_actions` and `trusted_signers`. Keep the old signer for as long as you may need to deploy images it signed.
+
+</Step>
+<Step title="Update the deploy workflow">
+
+Point it to the new policy commit and set the new `SIGNER`. **This example accepts only one signer.** Keep the previous deploy workflow for older images, or make the workflow choose from an approved list. Merge it and note the commit.
+
+</Step>
+<Step title="Approve the deploy workflow, then update the PR check">
+
+Add the deploy workflow's commit to `approved_actions`. Point `workflow-policy.yml` to that final policy commit, then let the app repos move to the new workflows.
+
+</Step>
+</Steps>
+
+</Block>
+
+<Block id="im-cluster" title="3.11 Check the image in the cluster" toc="3.11 Cluster policy">
+
+This is an example for Sigstore policy-controller. It requires a scan result signed by the release workflow, and allows the same severities as the main policy:
+
+```yaml title="cluster-image-policy.yaml"
+apiVersion: policy.sigstore.dev/v1beta1
+kind: ClusterImagePolicy
+metadata:
+  name: platform-released-images
+spec:
+  images:
+    - glob: ghcr.io/acme/**
+  authorities:
+    - name: secure-release
+      keyless:
+        url: https://fulcio.sigstore.dev
+        identities:
+          - issuer: https://token.actions.githubusercontent.com
+            subject: https://github.com/acme/platform-workflows/.github/workflows/secure-release.yml@1111111111111111111111111111111111111111
+      ctlog:
+        url: https://rekor.sigstore.dev
+      signatureFormat: bundle
+      attestations:
+        - name: allowed-severities-only
+          predicateType: https://cosign.sigstore.dev/attestation/vuln/v1
+          policy:
+            type: rego
+            data: |
+              package sigstore
+
+              default isCompliant = false
+
+              isCompliant {
+                input.predicateType == "https://cosign.sigstore.dev/attestation/vuln/v1"
+                is_array(input.predicate.scanner.result.Results)
+                count(not_allowed) == 0
+              }
+
+              not_allowed[i] {
+                vuln := input.predicate.scanner.result.Results[i].Vulnerabilities[_]
+                not allowed[vuln.Severity]
+              }
+
+              # Deny a vulnerability that has no severity at all.
+              not_allowed[i] {
+                vuln := input.predicate.scanner.result.Results[i].Vulnerabilities[_]
+                not vuln.Severity
+              }
+
+              allowed := {"HIGH", "MEDIUM", "LOW", "UNKNOWN"}
+```
+
+- **This uses older Rego syntax**, like the example in policy-controller's docs. It was tested separately using `opa eval --v0-compatible`. It allowed the lab's clean scan, and denied the old image's scan, a scan with no results, a finding with no severity and the wrong type of signed data.
+- **Cosign 3 uses the bundle format.** For this format, policy-controller's docs say it supports signed data (attestations), but not plain signatures. So this checks the signed scan result. `signatureFormat` goes inside the authority, as in [GitHub's own chart](https://github.com/github/artifact-attestations-helm-charts).
+- **It only checks namespaces you choose.** Add the label `policy.sigstore.dev/include: "true"` to a namespace to turn it on. By default, images there that don't match any policy are rejected, including sidecars. Start with the `warn` setting for images that don't match, and add policies for all the images you need.
+- **It doesn't check scan age or waivers**, so it isn't a copy of the main policy. An image released with a waiver would be blocked here. Decide how to handle that before you enforce it.
+
+<Note title="Unsure">
+
+This hasn't been tested in a cluster with policy-controller. Before you enforce it, test Cosign 3's keyless signatures, images with several scan results, images built for several platforms, and waivers.
+
+</Note>
+
+</Block>
+
+<Block id="im-rollout" title="3.12 From theory to enforcement" toc="3.12 Rollout plan">
+
+**What replaces each part of the lab:**
+
+| In the lab | Real use |
+| --- | --- |
+| `samples.sh` | `trivy-action`, with `evidence.sh` converting its report |
+| `bin/opa` | `setup-opa`, with the same policies and `gate.sh` |
+| A local key and `lab-key` | `cosign-installer`, keyless signing and the release workflow's identity |
+| The local registry | Your company's registry, such as JFrog Artifactory or GHCR |
+| `acme`, `1111…` and `2222…` | Your organization and the commits you've reviewed |
+
+**Roll it out in stages,** so you find problems before blocking releases:
+
+| Stage | What to do | Does it block anything? |
+| --- | --- | --- |
+| **1. Find out** | Run the action policy on every repo and save the results. Choose who owns the policies, approved actions, waivers and emergency process. | No |
+| **2. Build** | Review and approve the action commits. Create the platform workflows and test them with one app. | Only the test app |
+| **3. Try it out** | Put the ruleset in **Evaluate** mode. Report what the release policy would block, without blocking it. Fix false alarms. | No |
+| **4. Control the pipeline** | Turn on GitHub's approved actions list and SHA rule, then make the ruleset active. Require the platform workflow in dev, then QA and prod. | Yes |
+| **5. Control production** | Let only the platform's deploy workflow access production. Test the cluster check with warnings first, then enforce it. | Yes |
+| **6. Keep improving** | Rescan released images, review waivers, practise an emergency and replace action commits when needed. | Yes |
+
+**Before each stage that blocks anything,** agree what success looks like. For example: no unexplained blocks for two weeks, a tested emergency process, and every waiver has an owner and an end date.
+
+</Block>
+
+<Block id="im-working" title='3.13 What "working" looks like' toc="3.13 Working">
+
+<Tip title='What "working" looks like'>
+
+A release can only reach production if the platform's workflow built it, its scan has no Critical vulnerabilities without a valid waiver, and that workflow signed it. If any evidence is missing, the release is blocked with a clear reason.
+
+</Tip>
+
+<Checklist>
+
+- `opa test policy data` passes all 51 tests, with 100% coverage
+- Removing the `not` import makes two tests fail
+- `app-good.yml` passes, and `app-bad.yml` fails for three reasons
+- Only one of the seven samples is allowed
+- The old image's 4 Critical findings are blocked
+- The clean, signed image is allowed
+- The old image is blocked, even with a valid signature
+- An unsigned image, a different key, a scan of another image and an untrusted signer are all blocked
+- Replacing the signing action or ignoring a failed scan makes the platform workflow fail its check
+
+</Checklist>
+
+</Block>
+
+<Block id="im-cleanup" title="3.14 Clean up" toc="3.14 Clean up">
+
+Stop the lab registry, then delete the lab folder. This also deletes the test keys and Trivy's database:
+
+```bash
+docker rm -f opa-lab-registry
+cd ~ && rm -r ~/opa-cicd-lab
+```
+
+The tool images stay in Docker, so you can reuse them. Close this terminal or run `unset LAB COSIGN_PASSWORD` to clear the lab settings.
+
+</Block>
+
+<Block id="refs" title="References">
+
+- **OPA:** [Introduction](https://www.openpolicyagent.org/docs/), [Philosophy](https://www.openpolicyagent.org/docs/philosophy), [Using OPA in CI/CD](https://www.openpolicyagent.org/docs/cicd), [the `not` keyword](https://www.openpolicyagent.org/docs/policy-reference/keywords/not), [Policy testing](https://www.openpolicyagent.org/docs/policy-testing), [Integrating OPA](https://www.openpolicyagent.org/docs/integration), [REST API](https://www.openpolicyagent.org/docs/rest-api), [Bundles](https://www.openpolicyagent.org/docs/management-bundles), [Decision logs](https://www.openpolicyagent.org/docs/management-decision-logs)
+- **Conftest:** [Introduction](https://www.conftest.dev/), [Options](https://www.conftest.dev/options/), [Sharing policies](https://www.conftest.dev/sharing/), [Exceptions](https://www.conftest.dev/exceptions/)
+- **GitHub, controlling actions:** [Action policies for an enterprise](https://docs.github.com/en/enterprise-cloud@latest/admin/enforcing-policies/enforcing-policies-for-your-enterprise/enforcing-policies-for-github-actions-in-your-enterprise), [Secure use](https://docs.github.com/en/actions/reference/security/secure-use), [Available rules for rulesets](https://docs.github.com/en/enterprise-cloud@latest/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets), [Troubleshooting rulesets](https://docs.github.com/en/enterprise-cloud@latest/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/troubleshooting-rules)
+- **GitHub, releases:** [Reusable workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows), [Deployments and environments](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments), [Custom deployment protection rules](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/create-custom-protection-rules), [OpenID Connect](https://docs.github.com/en/actions/reference/security/oidc)
+- **GitHub, attestations:** [Artifact attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations), [Reusable workflows and SLSA Build Level 3](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/increase-security-rating), [Kubernetes admission controller](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/enforce-artifact-attestations), [SLSA levels](https://slsa.dev/spec/v1.0/levels)
+- **Actions used here:** [`aquasecurity/trivy-action`](https://github.com/aquasecurity/trivy-action), [`open-policy-agent/setup-opa`](https://github.com/open-policy-agent/setup-opa), [`sigstore/cosign-installer`](https://github.com/sigstore/cosign-installer), [`docker/build-push-action`](https://github.com/docker/build-push-action), [`docker/login-action`](https://github.com/docker/login-action), [`actions/checkout`](https://github.com/actions/checkout)
+- **Trivy 0.76.2:** [Configuration files](https://github.com/aquasecurity/trivy/blob/v0.76.2/docs/guide/configuration/index.md), [Filtering](https://github.com/aquasecurity/trivy/blob/v0.76.2/docs/guide/configuration/filtering.md), [Container images](https://github.com/aquasecurity/trivy/blob/v0.76.2/docs/guide/target/container_image.md), [Cosign vulnerability attestations](https://github.com/aquasecurity/trivy/blob/v0.76.2/docs/guide/supply-chain/attestation/vuln.md)
+- **Sigstore:** [Signing overview](https://docs.sigstore.dev/cosign/signing/overview/), [Verifying signatures](https://docs.sigstore.dev/cosign/verifying/verify/), [Attestations](https://docs.sigstore.dev/cosign/verifying/attestation/), [GitHub identities in Fulcio certificates](https://github.com/sigstore/fulcio/blob/main/docs/oidc.md), [`cosign signing-config create`](https://github.com/sigstore/cosign/blob/v3.1.6/doc/cosign_signing-config_create.md), [policy-controller](https://docs.sigstore.dev/policy-controller/overview/)
+- **Gatekeeper:** [External data](https://open-policy-agent.github.io/gatekeeper/website/docs/externaldata)
+- **Attacks:** [Trivy, GHSA-69fq-xp46-6x23](https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23), [tj-actions, GHSA-mrrh-fwg8-r2c3](https://github.com/advisories/GHSA-mrrh-fwg8-r2c3), [CISA alert on tj-actions](https://www.cisa.gov/news-events/alerts/2025/03/18/supply-chain-compromise-third-party-github-action-cve-2025-30066), [Bypassing GitHub Actions policies](https://blog.yossarian.net/2025/06/11/github-actions-policies-dumb-bypass)
+
+</Block>
+
+</Part>
