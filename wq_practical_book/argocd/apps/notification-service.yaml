@@ -4,6 +4,8 @@ metadata:
   name: notification-service
   namespace: argocd
 spec:
+  syncPolicy:
+    preserveResourcesOnDeletion: true   # deleting the app leaves the service running
   goTemplate: true
   goTemplateOptions: ["missingkey=error"]
   generators:

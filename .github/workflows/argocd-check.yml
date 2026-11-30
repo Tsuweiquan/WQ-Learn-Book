@@ -3,12 +3,14 @@ name: argocd-check
 # Pull request check for the Argo CD manifests in wq_practical_book/argocd/:
 #   1. yamllint: the files are valid YAML. Syntax errors and duplicate keys fail the check;
 #      most style problems are only warnings.
-#   2. A strict server-side dry run against Argo CD's CRDs: no unknown or wrong fields.
-#   3. .github/scripts/check_argocd.py: each ApplicationSet renders with Argo CD's own code,
+#   2. The OPA policies in wq_practical_book/policies/argocd/, run by Conftest. The policies'
+#      own tests run first.
+#   3. A strict server-side dry run against Argo CD's CRDs: no unknown or wrong fields.
+#   4. .github/scripts/check_argocd.py: each ApplicationSet renders with Argo CD's own code,
 #      no two Applications share a name, and each Application's chart renders with its
 #      values into valid manifests.
 #
-# Steps 2 and 3 need a Kubernetes API with Argo CD's CRDs and settings, so the job makes a
+# Steps 3 and 4 need a Kubernetes API with Argo CD's CRDs and settings, so the job makes a
 # throwaway kind cluster. No Argo CD pods run in it and nothing is deployed.
 #
 # Runs on a GitHub-hosted runner, so it's safe on pull requests from forks. It can't reach
@@ -19,6 +21,7 @@ on:
   pull_request:
     paths:
       - wq_practical_book/argocd/**
+      - wq_practical_book/policies/argocd/**
       - wq_practical_book/helm/notification-service/**   # rendered in place of the chart in zot
       - wq_practical_book/Lab/**/*values*.yaml           # used through $values
       - .github/scripts/check_argocd.py
@@ -35,6 +38,8 @@ concurrency:
 
 env:
   MANIFESTS: wq_practical_book/argocd
+  POLICIES: wq_practical_book/policies/argocd
+  CONFTEST_IMAGE: openpolicyagent/conftest:v0.71.1
   # The version in my cluster. When it changes, update the checksum (from the release's
   # cli_checksums.txt) and the Helm version (HELM_VERSION in Argo CD's hack/tool-versions.sh).
   ARGOCD_VERSION: v3.6.2
@@ -62,6 +67,12 @@ jobs:
         run: |
           yamllint -d '{extends: relaxed, rules: {line-length: disable, new-line-at-end-of-file: {level: warning}}}' \
             "$MANIFESTS"
+
+      - name: Check the OPA policies
+        run: |
+          conftest() { docker run --rm -v "$PWD:/project:ro" "$CONFTEST_IMAGE" "$@"; }
+          conftest verify --policy "$POLICIES"
+          conftest test --policy "$POLICIES" --output github "$MANIFESTS"
 
       - name: Install the argocd CLI
         run: |
