@@ -11,7 +11,7 @@ name: argocd-check
 #      values into valid manifests.
 #
 # Steps 3 and 4 need a Kubernetes API with Argo CD's CRDs and settings, so the job makes a
-# throwaway kind cluster. No Argo CD pods run in it and nothing is deployed.
+# throwaway kind cluster. Argo CD's controllers don't run in it, so nothing is deployed.
 #
 # Runs on a GitHub-hosted runner, so it's safe on pull requests from forks. It can't reach
 # my cluster or zot, so charts from zot are rendered from their copy in
@@ -81,19 +81,22 @@ jobs:
           echo "${ARGOCD_SHA256}  $RUNNER_TEMP/argocd" | sha256sum --check
           sudo install -m 755 "$RUNNER_TEMP/argocd" /usr/local/bin/argocd
 
-      - name: Create a throwaway cluster with Argo CD's CRDs and settings
+      - name: Create a throwaway cluster with what the argocd CLI needs
         run: |
           set -euo pipefail
           kind create cluster --name argocd-check
           kubectl create namespace argocd
           # argocd --core reads its settings from the current namespace.
           kubectl config set-context --current --namespace=argocd
-          # Rendering doesn't need Argo CD's pods, so leave the workloads out.
+          # `argocd --core` connects to the repo-server when it starts, and the repo-server
+          # needs the password that the redis pod creates. Leave both controllers out, so
+          # nothing is deployed.
           curl -fsSL "https://raw.githubusercontent.com/argoproj/argo-cd/${ARGOCD_VERSION}/manifests/core-install.yaml" \
-            | yq 'select(.kind != "Deployment" and .kind != "StatefulSet")' \
+            | yq 'select(.kind != "StatefulSet" and (.kind + "/" + .metadata.name) != "Deployment/argocd-applicationset-controller")' \
             | kubectl apply --server-side -f -
           kubectl wait --for=condition=Established --timeout=60s \
             crd/applications.argoproj.io crd/applicationsets.argoproj.io crd/appprojects.argoproj.io
+          kubectl rollout status deployment/argocd-repo-server --timeout=300s
 
       - name: Dry run against Argo CD's CRDs
         run: kubectl apply --dry-run=server --validate=strict --recursive -f "$MANIFESTS"
