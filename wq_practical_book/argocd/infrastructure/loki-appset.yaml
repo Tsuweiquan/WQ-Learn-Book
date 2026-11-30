@@ -33,8 +33,9 @@ spec:
         server: https://kubernetes.default.svc
         namespace: observability
       syncPolicy:
+        preserveResourcesOnDeletion: true   # deleting the app leaves Loki running
         automated:
-          prune: true
+          prune: true # Quite Dangerous, remember to set this to false in production
           selfHeal: true
         syncOptions:
         - CreateNamespace=true

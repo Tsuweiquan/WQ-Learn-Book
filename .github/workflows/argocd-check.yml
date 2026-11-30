@@ -1,0 +1,91 @@
+name: argocd-check
+
+# Pull request check for the Argo CD manifests in wq_practical_book/argocd/:
+#   1. yamllint: the files are valid YAML. Syntax errors and duplicate keys fail the check;
+#      most style problems are only warnings.
+#   2. A strict server-side dry run against Argo CD's CRDs: no unknown or wrong fields.
+#   3. .github/scripts/check_argocd.py: each ApplicationSet renders with Argo CD's own code,
+#      no two Applications share a name, and each Application's chart renders with its
+#      values into valid manifests.
+#
+# Steps 2 and 3 need a Kubernetes API with Argo CD's CRDs and settings, so the job makes a
+# throwaway kind cluster. No Argo CD pods run in it and nothing is deployed.
+#
+# Runs on a GitHub-hosted runner, so it's safe on pull requests from forks. It can't reach
+# my cluster or zot, so charts from zot are rendered from their copy in
+# wq_practical_book/helm/.
+
+on:
+  pull_request:
+    paths:
+      - wq_practical_book/argocd/**
+      - wq_practical_book/helm/notification-service/**   # rendered in place of the chart in zot
+      - wq_practical_book/Lab/**/*values*.yaml           # used through $values
+      - .github/scripts/check_argocd.py
+      - .github/workflows/argocd-check.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to the same PR cancels the older run.
+concurrency:
+  group: argocd-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  MANIFESTS: wq_practical_book/argocd
+  # The version in my cluster. When it changes, update the checksum (from the release's
+  # cli_checksums.txt) and the Helm version (HELM_VERSION in Argo CD's hack/tool-versions.sh).
+  ARGOCD_VERSION: v3.6.2
+  ARGOCD_SHA256: 80cc51ce8eb39d5601d54fd14225ed15a04ccf4baa3427f5c1e72a4e342aa0b2
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04   # this image includes kind, kubectl and yq
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: azure/setup-helm@v5
+        with:
+          version: v4.3.2   # the Helm version Argo CD v3.6.2 renders charts with
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install yamllint and PyYAML
+        run: pip install --quiet yamllint==1.38.0 PyYAML==6.0.3
+
+      - name: Lint the YAML
+        run: |
+          yamllint -d '{extends: relaxed, rules: {line-length: disable, new-line-at-end-of-file: {level: warning}}}' \
+            "$MANIFESTS"
+
+      - name: Install the argocd CLI
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/argocd" \
+            "https://github.com/argoproj/argo-cd/releases/download/${ARGOCD_VERSION}/argocd-linux-amd64"
+          echo "${ARGOCD_SHA256}  $RUNNER_TEMP/argocd" | sha256sum --check
+          sudo install -m 755 "$RUNNER_TEMP/argocd" /usr/local/bin/argocd
+
+      - name: Create a throwaway cluster with Argo CD's CRDs and settings
+        run: |
+          set -euo pipefail
+          kind create cluster --name argocd-check
+          kubectl create namespace argocd
+          # argocd --core reads its settings from the current namespace.
+          kubectl config set-context --current --namespace=argocd
+          # Rendering doesn't need Argo CD's pods, so leave the workloads out.
+          curl -fsSL "https://raw.githubusercontent.com/argoproj/argo-cd/${ARGOCD_VERSION}/manifests/core-install.yaml" \
+            | yq 'select(.kind != "Deployment" and .kind != "StatefulSet")' \
+            | kubectl apply --server-side -f -
+          kubectl wait --for=condition=Established --timeout=60s \
+            crd/applications.argoproj.io crd/applicationsets.argoproj.io crd/appprojects.argoproj.io
+
+      - name: Dry run against Argo CD's CRDs
+        run: kubectl apply --dry-run=server --validate=strict --recursive -f "$MANIFESTS"
+
+      - name: Render the ApplicationSets and their charts
+        run: python .github/scripts/check_argocd.py
