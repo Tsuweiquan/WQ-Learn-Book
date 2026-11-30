@@ -5,6 +5,8 @@ metadata:
   name: loki-monolithic-appset
   namespace: argocd
 spec:
+  syncPolicy:
+    preserveResourcesOnDeletion: true   # deleting the app leaves Loki running
   goTemplate: true
   goTemplateOptions: ["missingkey=error"]
   generators:
@@ -33,7 +35,6 @@ spec:
         server: https://kubernetes.default.svc
         namespace: observability
       syncPolicy:
-        preserveResourcesOnDeletion: true   # deleting the app leaves Loki running
         automated:
           prune: true # Quite Dangerous, remember to set this to false in production
           selfHeal: true

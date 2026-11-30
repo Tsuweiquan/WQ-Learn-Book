@@ -5,9 +5,9 @@
 2. No two Applications share a name, for example after copying an ApplicationSet.
 3. Each Application's chart renders with its values, and kubeconform accepts the result.
 
-`argocd --core` needs a cluster with Argo CD's CRDs and settings in the current kubeconfig
-context. .github/workflows/argocd-check.yml makes a throwaway kind cluster for that. Don't
-point this at a real cluster.
+`argocd --core` needs a cluster with Argo CD's CRDs, settings, redis and repo-server in the
+current kubeconfig context. .github/workflows/argocd-check.yml makes a throwaway kind
+cluster for that. Don't point this at a real cluster.
 
 What it doesn't check:
 - ApplicationSets that use a generator needing live access (Git, SCM, cluster). They may
