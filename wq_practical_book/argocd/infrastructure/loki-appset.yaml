@@ -1,0 +1,40 @@
+# ApplicationSet referencing to public helm chart but with local values files.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: loki-monolithic-appset
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+  - list:
+      elements:
+      - env: lab
+        chartVersion: "21.2.3"
+
+  template:
+    metadata:
+      name: 'loki'
+    spec:
+      project: default
+      sources:
+      - repoURL: https://grafana-community.github.io/helm-charts
+        chart: loki
+        targetRevision: '{{ .chartVersion }}'
+        helm:
+          releaseName: loki
+          valueFiles:
+          - $values/wq_practical_book/Lab/otel-java-kind/02-logs/loki-monolithic-values.yaml
+      - repoURL: https://github.com/Tsuweiquan/WQ-Learn-Book.git
+        targetRevision: main
+        ref: values
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: observability
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+        - CreateNamespace=true
