@@ -1,0 +1,42 @@
+# ApplicationSet referencing to public helm chart but with local values files.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: zot-appset
+  namespace: argocd
+spec:
+  syncPolicy:
+    preserveResourcesOnDeletion: true   # deleting the app leaves Loki running
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+  - list:
+      elements:
+      - env: lab
+        chartVersion: "0.1.135"
+
+  template:
+    metadata:
+      name: 'zot'
+    spec:
+      project: default
+      sources:
+      - repoURL: https://zotregistry.dev/helm-charts
+        chart: zot
+        targetRevision: '{{ .chartVersion }}'
+        helm:
+          releaseName: zot
+          valueFiles:
+          - $values/wq_practical_book/Lab/argocd-gitops/01-zot/zot-values.yaml
+      - repoURL: https://github.com/Tsuweiquan/WQ-Learn-Book.git
+        targetRevision: main
+        ref: values
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: registry
+      syncPolicy:
+        automated:
+          prune: false # Quite Dangerous, remember to set this to false in production
+          selfHeal: true
+        syncOptions:
+        - CreateNamespace=true
