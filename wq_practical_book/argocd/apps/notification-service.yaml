@@ -14,6 +14,8 @@ spec:
       - env: dev
         chartVersion: "1.*"       # follow every 1.x release
         helmValues:
+          image:
+            repository: zot.internal.kind.test/docker-dev/notification-service
           httpRoute:
             hostnames:
               - "notification-service-dev.internal.kind.test"
@@ -24,6 +26,8 @@ spec:
       - env: qa
         chartVersion: "1.0.3"     # pinned; promote by editing this
         helmValues:
+          image:
+            repository: zot.internal.kind.test/docker-qa/notification-service
           httpRoute:
             hostnames:
               - "notification-service-qa.internal.kind.test"
@@ -33,6 +37,8 @@ spec:
       - env: prod
         chartVersion: "1.0.3"     # pinned; promote by editing this
         helmValues:
+          image:
+            repository: zot.internal.kind.test/docker-prod/notification-service
           httpRoute:
             hostnames:
               - "notification-service-prod.internal.kind.test"
