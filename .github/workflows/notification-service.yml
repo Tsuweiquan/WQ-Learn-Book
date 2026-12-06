@@ -1,6 +1,8 @@
 name: notification-service
 
 # Builds the app, builds its image and loads the image into the local KinD cluster.
+# Publishes the image to zot's docker-dev "repo" as an OCI image, and the chart to charts/.
+# docker-qa and docker-prod are filled only by promotion (a copy by digest), never by a build.
 # Runs on the self-hosted runner (homepc), because that machine has the KinD cluster.
 #
 # Runner prerequisites (one-time, on homepc):
@@ -9,6 +11,8 @@ name: notification-service
 #       sudo usermod -aG docker gh-runner
 #       sudo systemctl restart actions.runner.Tsuweiquan-WQ-Learn-Book.homepc.service
 #   - kind on PATH and a cluster named "kind" (node container kind-control-plane)
+#   - skopeo on PATH (sudo apt install skopeo), and the lab CA in the system trust store
+#     so it trusts https://zot.internal.kind.test
 #
 # Only a push to main (a merged PR) and manual runs trigger it, never pull_request: this
 # is a public repo, and a pull_request trigger would let a fork's code run on the home
@@ -36,6 +40,7 @@ env:
   APP_DIR: wq_practical_book/apps/notification-service
   IMAGE: notification-service
   REGISTRY: zot.internal.kind.test
+  DEV_REPO: docker-dev            # like a JFrog local repo: a path prefix in zot
   KIND_CLUSTER: kind
 
 jobs:
@@ -88,10 +93,26 @@ jobs:
           docker exec "${KIND_CLUSTER}-control-plane" crictl images \
             | grep -E "${IMAGE}[[:space:]]+${VERSION}[[:space:]]"
 
-      - name: Push the image into the internal registry
+      - name: Publish the image to docker-dev as an OCI image
+        # skopeo reads the image straight from the local Docker daemon and writes an OCI
+        # manifest (--format oci). docker push would send a Docker v2 schema 2 manifest.
+        # Publishing OCI from the start means promotion to docker-qa/docker-prod can copy
+        # with --preserve-digests and never needs a conversion.
         run: |
-          docker tag "${IMAGE}:${VERSION}" "${REGISTRY}/${IMAGE}:${VERSION}"
-          docker push "${REGISTRY}/${IMAGE}:${VERSION}"
+          DEST="${REGISTRY}/${DEV_REPO}/${IMAGE}:${VERSION}"
+          echo "DEST=$DEST" >> "$GITHUB_ENV"
+          skopeo copy --format oci "docker-daemon:${IMAGE}:${VERSION}" "docker://${DEST}"
+
+      - name: Check the image in docker-dev is an OCI manifest
+        run: |
+          MEDIA_TYPE=$(skopeo inspect --raw "docker://${DEST}" \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin).get("mediaType", ""))')
+          echo "mediaType: $MEDIA_TYPE"
+          if [ "$MEDIA_TYPE" != "application/vnd.oci.image.manifest.v1+json" ]; then
+            echo "::error::${DEST} is not an OCI image manifest"
+            exit 1
+          fi
+          skopeo inspect --format 'digest: {{.Digest}}' "docker://${DEST}"
 
       - name: Package into OCI and push to the internal registry
         working-directory: wq_practical_book
